@@ -18,6 +18,12 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+try:
+    from trading_calendar import is_session as scheduled_session
+except ImportError:
+    scheduled_session = None
 HORIZONS = (1, 3, 5)
 TARGET_RETURN = .015
 OC_TARGET = .006
@@ -252,6 +258,15 @@ def main():
     while d <= args.as_of:
         if d.weekday() < 5:
             q = load_day_quotes(d, args.cache_dir)
+            if scheduled_session is not None:
+                try:
+                    expected = scheduled_session(d)
+                except ValueError:  # historical dates outside reviewed years
+                    expected = None
+                if expected is True and not q:
+                    raise ValueError(f"{d}: 公告開市卻無兩市場行情；停止以免交易日位移")
+                if expected is False and q:
+                    raise ValueError(f"{d}: 公告休市卻有行情；請核對交易日曆")
             if q:
                 quotes[pd.Timestamp(d)] = q
         d += timedelta(days=1)
