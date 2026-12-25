@@ -2,14 +2,31 @@
 每日選股預測腳本 - 由 GitHub Actions 自動執行
 執行完畢後將 xlsx 存入 results/ 資料夾，並 commit 回 repo
 """
+import os
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+from trading_calendar import plan, taiwan_today
+
+# 在任何資料抓取之前，先檢查台灣當日及前一個交易日。
+run_date = date.fromisoformat(os.environ["PREDICTION_RUN_DATE"]) if "PREDICTION_RUN_DATE" in os.environ else taiwan_today()
+session = plan(run_date)
+if session is None:
+    print(f"休市日 {run_date}，不產出報表")
+    raise SystemExit(0)
+requested_base = os.environ.get("PREDICTION_BASE_DATE")
+if requested_base is not None and requested_base != session.isoformat():
+    raise RuntimeError("預測基準日與交易日曆不一致")
+base_date = datetime.combine(session, datetime.min.time())
+output_dir = Path(os.environ.get("PREDICTION_OUTPUT_DIR", "results"))
+
 import requests
 import pandas as pd
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.metrics import average_precision_score, precision_score
 from xgboost import XGBClassifier
 from model_utils import prepare_training_data
-import time, re, os
-from datetime import datetime, timedelta
+import time, re
 import warnings
 
 warnings.filterwarnings('ignore')
@@ -36,7 +53,7 @@ LIMIT_FEATURES = [
     '控一比', '控二比', '控三比', '借券潛在比', '成交量比5日', '開收比'
 ]
 
-os.makedirs("results", exist_ok=True)
+output_dir.mkdir(parents=True, exist_ok=True)
 
 # ==========================================
 # 抓 TAIFEX 個股期貨標的清單
@@ -62,10 +79,6 @@ futures_stocks = get_futures_stocks()
 # ==========================================
 # 確定預測日（前一個交易日）
 # ==========================================
-base_date = datetime.utcnow() + timedelta(hours=8) - timedelta(days=1)
-while base_date.weekday() >= 5:
-    base_date -= timedelta(days=1)
-
 print(f"📅 預測基準日：{base_date.strftime('%Y-%m-%d')}")
 
 # ==========================================
@@ -248,8 +261,9 @@ def analyze_stock(item, base_date):
     # 資料新鮮度檢查：法人/持股若落後價格日，特徵會被 fillna/ffill 靜默失真
     price_last = df_price['Date'].max()
     data_warns = []
-    if pd.Timestamp(base_date).normalize() > prediction_date:
-        data_warns.append(f"價格落後{(pd.Timestamp(base_date).normalize() - prediction_date).days}日")
+    if pd.Timestamp(base_date).normalize() != prediction_date:
+        print(f"⚠️ {sid} 價格資料日 {prediction_date:%Y-%m-%d} 不符基準日，略過")
+        return None
     if f['Date'].max() < price_last:
         data_warns.append(f"法人落後{(price_last - f['Date'].max()).days}日")
     if df_hold['Date'].max() < price_last:
@@ -380,9 +394,11 @@ for grade in ["A 強訊號", "B XGB獨立", "C Tree獨立"]:
               "、".join(f"{r['代號']}{r['股名']}" for _, r in sub.iterrows()))
 print("=" * 50)
 
-# 存 Excel
-filename = f"results/v4主力_{base_date.strftime('%Y%m%d')}.xlsx"
-with pd.ExcelWriter(filename, engine='openpyxl') as writer:
+# 存 Excel：記錄實際產出時間，供未來回測判斷是否能於開盤使用。
+result_df["產出時間"] = datetime.now(ZoneInfo("Asia/Taipei")).isoformat(timespec="seconds")
+filename = output_dir / f"v4主力_{base_date.strftime('%Y%m%d')}.xlsx"
+tmp_filename = filename.with_suffix(".tmp.xlsx")
+with pd.ExcelWriter(tmp_filename, engine='openpyxl') as writer:
     result_df[result_df['等級'] == 'A 強訊號'].to_excel(writer, sheet_name='A強訊號',    index=False)
     result_df[result_df['等級'] == 'B XGB獨立'].to_excel(writer, sheet_name='B_XGB獨立', index=False)
     result_df[result_df['等級'] == 'C Tree獨立'].to_excel(writer, sheet_name='C_Tree獨立',index=False)
@@ -391,4 +407,5 @@ with pd.ExcelWriter(filename, engine='openpyxl') as writer:
     )
     result_df.to_excel(writer, sheet_name='全部', index=False)
 
+os.replace(tmp_filename, filename)
 print(f"\n✅ 已儲存：{filename}")

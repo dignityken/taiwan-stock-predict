@@ -17,28 +17,51 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v4
 
+      # ubuntu-latest includes Python 3; gate before installing dependencies.
+      - name: Check Taiwan cash market calendar
+        id: calendar
+        run: |
+          set -euo pipefail
+          python3 trading_calendar.py >> "$GITHUB_OUTPUT"
+
       - name: Set up Python
+        if: steps.calendar.outputs.should_run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
 
       - name: Install dependencies
+        if: steps.calendar.outputs.should_run == 'true'
         run: pip install -r requirements.txt
 
       - name: Install Chinese font
+        if: steps.calendar.outputs.should_run == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y fonts-wqy-zenhei
 
       - name: Run prediction
+        if: steps.calendar.outputs.should_run == 'true'
         env:
           FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
-        run: python predict.py
+          PREDICTION_RUN_DATE: ${{ steps.calendar.outputs.run_date }}
+          PREDICTION_BASE_DATE: ${{ steps.calendar.outputs.base_date }}
+        run: |
+          set -euo pipefail
+          PREDICTION_OUTPUT_DIR=$(mktemp -d "$RUNNER_TEMP/stock-report.XXXXXX")
+          export PREDICTION_OUTPUT_DIR
+          python predict.py
+          fresh_xlsx="$PREDICTION_OUTPUT_DIR/v4主力_${PREDICTION_BASE_DATE//-/}.xlsx"
+          test -s "$fresh_xlsx"
+          echo "FRESH_XLSX=$fresh_xlsx" >> "$GITHUB_ENV"
 
       - name: Export Telegram images
+        if: steps.calendar.outputs.should_run == 'true'
         run: |
-          latest_xlsx=$(ls -t results/*.xlsx | head -1)
+          set -euo pipefail
+          latest_xlsx="$FRESH_XLSX"
+          test -s "$latest_xlsx"
           limit_png="${latest_xlsx%.xlsx}_漲停候選.png"
           xgb_png="${latest_xlsx%.xlsx}_B_XGB獨立.png"
 
@@ -49,9 +72,12 @@ jobs:
           python scripts/export_stock_snapshot.py "$latest_xlsx" "$limit_png" limit
           python scripts/export_stock_snapshot.py "$latest_xlsx" "$xgb_png" xgb
 
+          test -s "$limit_png"
+          test -s "$xgb_png"
           echo "STOCK_IMAGES=$limit_png|$xgb_png" >> "$GITHUB_ENV"
 
       - name: Send Telegram image
+        if: steps.calendar.outputs.should_run == 'true'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -87,11 +113,20 @@ jobs:
           done
 
       - name: Commit results
+        if: steps.calendar.outputs.should_run == 'true'
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          git add results/
+          set -euo pipefail
+          IFS='|' read -ra images <<< "$STOCK_IMAGES"
+          mkdir -p results
+          for path in "$FRESH_XLSX" "${images[@]}"; do
+            test -s "$path"
+            dest="results/$(basename "$path")"
+            cp "$path" "$dest"
+            git add -- "$dest"
+          done
 
-          git diff --cached --quiet || git commit -m "📊 自動選股結果 $(date -u +%Y-%m-%d --date='8 hours')"
+          git diff --cached --quiet || git commit -m "📊 自動選股結果 ${{ steps.calendar.outputs.run_date }}"
           git push
