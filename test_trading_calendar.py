@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parent
 class CalendarTest(unittest.TestCase):
     def test_market_dates(self):
         cases = {
+            "2026-10-23": None,  # typhoon closure
+            "2026-10-27": "2026-10-22",
             "2026-12-25": None,
             "2026-12-28": "2026-12-24",
             "2027-01-01": None,
